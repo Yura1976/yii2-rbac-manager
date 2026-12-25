@@ -1,0 +1,37 @@
+{
+    "name": "yura1976/yii2-rbac-manager",
+    "description": "Section-based RBAC for Yii2 advanced admin panels: sections × view/edit/delete/export from config, superadmin, staff and role matrix screens, access filter, password reset by e-mail code, session guard, TOTP 2FA",
+    "type": "yii2-extension",
+    "keywords": ["yii2", "rbac", "admin", "permissions", "roles", "staff", "2fa", "totp", "two-factor"],
+    "license": "MIT",
+    "authors": [
+        {"name": "Yura1976", "homepage": "https://github.com/Yura1976"}
+    ],
+    "support": {
+        "issues": "https://github.com/Yura1976/yii2-rbac-manager/issues",
+        "source": "https://github.com/Yura1976/yii2-rbac-manager"
+    },
+    "require": {
+        "php": ">=8.1",
+        "yiisoft/yii2": "~2.0.45",
+        "yura1976/yii2-audit": "^1.0"
+    },
+    "require-dev": {
+        "phpunit/phpunit": "^8.5 || ^9.6 || ^10.5"
+    },
+    "suggest": {
+        "yiisoft/yii2-bootstrap5": "The package views use Bootstrap 5 classes"
+    },
+    "autoload": {
+        "psr-4": {"yura1976\\rbac\\": "src/"}
+    },
+    "autoload-dev": {
+        "psr-4": {"yura1976\\rbac\\tests\\": "tests/"}
+    },
+    "extra": {
+        "branch-alias": {"dev-main": "1.0.x-dev"}
+    },
+    "config": {
+        "allow-plugins": {"yiisoft/yii2-composer": true}
+    }
+}
