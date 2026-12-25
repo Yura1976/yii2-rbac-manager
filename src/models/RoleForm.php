@@ -79,7 +79,7 @@ class RoleForm extends Model
     {
         $m = RbacManager::current();
         $out = [];
-        foreach ($m->sections as $key => $s) {
+        foreach ($m->sections() as $key => $s) {
             $row = (array)($this->matrix[$key] ?? []);
             $levels = array_values(array_intersect($s['levels'], array_keys(array_filter($row))));
             if ($levels && in_array(RbacManager::VIEW, $s['levels'], true) && !in_array(RbacManager::VIEW, $levels, true)) {
@@ -167,16 +167,9 @@ class RoleForm extends Model
         return null;
     }
 
-    /** section permissions that are not in the database yet (a new section in the config) */
+    /** section permissions that are not in the database yet (a new section in the config or in the admin panel); descriptions follow the titles */
     public static function ensurePermissions(): void
     {
-        $auth = Yii::$app->authManager;
-        foreach (RbacManager::current()->permissions() as $name => $description) {
-            if (!$auth->getPermission($name)) {
-                $p = $auth->createPermission($name);
-                $p->description = $description;
-                $auth->add($p);
-            }
-        }
+        RbacManager::current()->syncPermissions();
     }
 }

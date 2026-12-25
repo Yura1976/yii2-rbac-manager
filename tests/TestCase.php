@@ -10,6 +10,8 @@ use yura1976\rbac\components\AuthManager;
 use yura1976\rbac\migrations\M241225000100RbacSections;
 use yura1976\rbac\migrations\M241225000200StaffTwoFactor;
 use yura1976\rbac\migrations\M241225000300StaffResetCode;
+use yura1976\rbac\migrations\M261225100000RbacSectionOverrides;
+use yura1976\rbac\migrations\M261225110000RbacSecurity;
 use yura1976\rbac\RbacManager;
 use yura1976\rbac\tests\app\TestMailer;
 use yura1976\rbac\tests\app\TestSession;
@@ -39,7 +41,7 @@ abstract class TestCase extends \PHPUnit\Framework\TestCase
             'vendorPath' => dirname(__DIR__) . '/vendor',
             'language' => 'en-US',
             'bootstrap' => ['audit', 'rbac'],
-            'controllerMap' => ['orders' => app\OrdersController::class],
+            'controllerMap' => ['orders' => app\OrdersController::class, 'catalog' => app\CatalogController::class],
             'as access' => \yura1976\rbac\filters\SectionAccess::class,
             'components' => [
                 'db' => ['class' => \yii\db\Connection::class, 'dsn' => 'sqlite::memory:'],
@@ -49,6 +51,8 @@ abstract class TestCase extends \PHPUnit\Framework\TestCase
                     'on afterLogin' => [\yura1976\rbac\components\SessionGuard::class, 'onLogin']],
                 'authManager' => ['class' => AuthManager::class],
                 'mailer' => ['class' => TestMailer::class, 'useFileTransport' => false],
+                'cache' => ['class' => \yii\caching\ArrayCache::class],
+                'assetManager' => ['bundles' => false],
                 'audit' => ['class' => Audit::class, 'skipTables' => ['auth_assignment', 'auth_item', 'auth_item_child', 'auth_rule', 'staff_two_factor', 'staff_backup_code', 'staff_trusted_device', 'staff_reset_code']],
                 'rbac' => [
                     'class' => RbacManager::class,
@@ -61,9 +65,12 @@ abstract class TestCase extends \PHPUnit\Framework\TestCase
                         'site' => ['*', ['index' => 'view']],
                         'staff' => ['!', ['password' => ['*', 'edit'], 'disable' => 'edit', 'two-factor' => ['*', 'edit'], 'reset-two-factor' => 'edit']],
                         'role' => ['!', []],
+                        'sections' => ['!', []],
                         'orders' => ['orders', ['secret' => ['pages', 'edit']]],
                     ],
                     'exportParamPattern' => '/^exportFull_/',
+                    // superadmins of the tests have no 2FA; SecurityTest switches it on
+                    'enforceTwoFactor' => false,
                 ],
             ],
         ]);
@@ -74,7 +81,7 @@ abstract class TestCase extends \PHPUnit\Framework\TestCase
         ob_start();
         require_once Yii::getAlias('@yii/rbac/migrations/m140506_102106_rbac_init.php');
         $ok = (new \m140506_102106_rbac_init(['db' => $db, 'compact' => true]))->up();
-        foreach ([M241225000000CreateAuditTables::class, M241225000100RbacSections::class, M241225000200StaffTwoFactor::class, M241225000300StaffResetCode::class] as $class) {
+        foreach ([M241225000000CreateAuditTables::class, M241225000100RbacSections::class, M241225000200StaffTwoFactor::class, M241225000300StaffResetCode::class, M261225100000RbacSectionOverrides::class, M261225110000RbacSecurity::class] as $class) {
             $ok = $ok !== false && (new $class(['db' => $db, 'compact' => true]))->up() !== false;
         }
         $out = ob_get_clean();
@@ -85,6 +92,10 @@ abstract class TestCase extends \PHPUnit\Framework\TestCase
         $db->createCommand('DELETE FROM audit_change')->execute();
         $db->createCommand('DELETE FROM audit_event')->execute();
         Audit::current()->reset();
+        // the log tables appeared after the first commands of the setup: let the component check them again
+        $ready = new \ReflectionProperty(Audit::class, 'ready');
+        $ready->setAccessible(true);
+        $ready->setValue(Audit::current(), null);
     }
 
     protected function createUser(string $email, array $roles = [], string $password = 'secret-password'): User
@@ -120,12 +131,13 @@ abstract class TestCase extends \PHPUnit\Framework\TestCase
         Yii::$app->user->login($user);
     }
 
-    protected function runRoute(string $route, string $method = 'GET', array $post = [])
+    protected function runRoute(string $route, string $method = 'GET', array $post = [], array $params = [])
     {
         $_SERVER['REQUEST_METHOD'] = $method;
         $_SERVER['REQUEST_URI'] = '/' . $route;
         Yii::$app->request->setBodyParams($post);
         Audit::current()->reset();   // a new request — a new log record
-        return Yii::$app->runAction($route);
+        Yii::$app->request->setQueryParams($params);
+        return Yii::$app->runAction($route, $params);
     }
 }

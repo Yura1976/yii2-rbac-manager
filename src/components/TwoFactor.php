@@ -11,8 +11,11 @@ use yura1976\rbac\RbacManager;
 /**
  * Two-factor login to the admin panel: after the password — a code from an authenticator app (TOTP) or a backup code.
  *
- * Who needs it — {@see TwoFactorConfig::$roles}. A password reset by e-mail does not disable 2FA: without the phone
- * (or a backup code) access to the mailbox is not enough.
+ * Who needs it — the roles of the page «Security» (1.1, {@see RbacManager::twoFactorRolesSetting()}), until they are set
+ * there — {@see TwoFactorConfig::$roles}. A staff member may also enable 2FA voluntarily (column `voluntary`): the code is
+ * asked at login as well. 2FA set up because of a role requirement is not asked when the requirement is switched off —
+ * the secret stays, so switching it on again needs no new setup. A password reset by e-mail does not disable 2FA: without
+ * the phone (or a backup code) access to the mailbox is not enough.
  *  - `staff_two_factor`: secret (encrypted with {@see TwoFactorConfig::$key}), last accepted step (no code twice),
  *    wrong codes in a row and a lock after {@see TwoFactorConfig::$maxFails};
  *  - `staff_backup_code`: one-time backup codes — only hashes in the database;
@@ -27,11 +30,18 @@ class TwoFactor
         return RbacManager::current()->getTwoFactorConfig();
     }
 
-    /** roles that must use 2FA */
+    /** roles that must use 2FA: the page «Security», otherwise the config */
     public static function roles(): array
     {
+        $db = RbacManager::current()->twoFactorRolesSetting();
+        return $db ?? self::configRoles();
+    }
+
+    /** roles that must use 2FA by the config ({@see TwoFactorConfig::$roles}, params, superadmin) */
+    public static function configRoles(): array
+    {
         $c = self::config();
-        return $c->roles ?? (Yii::$app->params[$c->rolesParam] ?? [RbacManager::current()->superadminRole]);
+        return array_values((array)($c->roles ?? (Yii::$app->params[$c->rolesParam] ?? [RbacManager::current()->superadminRole])));
     }
 
     /** does the account need 2FA (by roles) */
@@ -54,6 +64,54 @@ class TwoFactor
         return self::row($userId) !== null;
     }
 
+    /** the table has the column `voluntary` (migration M261225110000 applied) */
+    public static function hasVoluntary(): bool
+    {
+        static $cache = [];
+        $db = Yii::$app->db;
+        $key = $db->dsn . '|' . self::config()->table;
+        if (!isset($cache[$key])) {
+            $schema = $db->getTableSchema(self::config()->table, true);
+            $cache[$key] = $schema !== null && $schema->getColumn('voluntary') !== null;
+        }
+        return $cache[$key];
+    }
+
+    /** 2FA enabled by the staff member themselves (without the column — as in 1.0: every enabled 2FA is asked) */
+    public static function isVoluntary(?array $row): bool
+    {
+        return $row !== null && (!array_key_exists('voluntary', $row) || (bool)$row['voluntary']);
+    }
+
+    /** is the code asked at login: required by a role, or enabled voluntarily */
+    public static function asked($userId): bool
+    {
+        return self::required($userId) || self::isVoluntary(self::row($userId));
+    }
+
+    /** voluntary 2FA on/off for an enabled 2FA (when roles do not require it, off — the code is not asked) */
+    public static function setVoluntary($userId, bool $on): void
+    {
+        if (self::hasVoluntary()) {
+            Yii::$app->db->createCommand()->update(self::config()->table, ['voluntary' => $on ? 1 : 0], ['user_id' => (int)$userId])->execute();
+            self::audit($on ? RbacManager::t('2FA: the code is asked at login (voluntary)') : RbacManager::t('2FA: the code is not asked at login (not required for the roles)'), $userId);
+        }
+    }
+
+    /** disable 2FA by the staff member (not required for their roles): secret, backup codes, trusted devices */
+    public static function disable($userId): void
+    {
+        $c = self::config();
+        $db = Yii::$app->db;
+        $db->createCommand()->delete($c->table, ['user_id' => (int)$userId])->execute();
+        $db->createCommand()->delete($c->backupTable, ['user_id' => (int)$userId])->execute();
+        $db->createCommand()->delete($c->deviceTable, ['user_id' => (int)$userId])->execute();
+        if (Yii::$app->has('response') && Yii::$app->response instanceof \yii\web\Response) {
+            Yii::$app->response->cookies->remove($c->cookie);
+        }
+        self::audit(RbacManager::t('2FA disabled by the staff member'), $userId);
+    }
+
     /**
      * Second step of the login, called after a valid password.
      * @return array [step, trusted]: step — null (log in now), 'code' (enter the code) or 'setup' (set up 2FA first);
@@ -62,10 +120,11 @@ class TwoFactor
     public static function startLogin($user, bool $remember): array
     {
         $id = (int)$user->getId();
-        if (!self::required($id) && !self::enabled($id)) {
+        $row = self::row($id);
+        $enabled = $row !== null;
+        if (!self::required($id) && !self::isVoluntary($row)) {
             return [null, false];
         }
-        $enabled = self::enabled($id);
         if ($enabled && self::trusted($user)) {
             return [null, true];
         }
@@ -107,11 +166,14 @@ class TwoFactor
     {
         $c = self::config();
         $db = Yii::$app->db;
+        $required = self::required($userId);
         $db->createCommand()->delete($c->table, ['user_id' => (int)$userId])->execute();
-        $db->createCommand()->insert($c->table, [
-            'user_id' => (int)$userId, 'secret' => self::encrypt($secret), 'enabled_at' => time(), 'last_step' => $step, 'fails' => 0,
-        ])->execute();
-        self::audit(RbacManager::t('2FA enabled'), $userId);
+        $row = ['user_id' => (int)$userId, 'secret' => self::encrypt($secret), 'enabled_at' => time(), 'last_step' => $step, 'fails' => 0];
+        if (self::hasVoluntary()) {
+            $row['voluntary'] = $required ? 0 : 1;   // not required — enabled by the staff member: asked at login as well
+        }
+        $db->createCommand()->insert($c->table, $row)->execute();
+        self::audit($required ? RbacManager::t('2FA enabled') : RbacManager::t('2FA enabled voluntarily'), $userId);
         return self::newBackupCodes($userId, false);
     }
 

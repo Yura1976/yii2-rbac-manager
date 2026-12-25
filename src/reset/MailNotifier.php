@@ -7,11 +7,11 @@ use yii\base\BaseObject;
 use yura1976\rbac\RbacManager;
 
 /** Notifications by the `mailer` component with the package views (`@yura1976/rbac/mail` or {@see $viewPath}). */
-class MailNotifier extends BaseObject implements NotifierInterface
+class MailNotifier extends BaseObject implements NotifierInterface, SecurityNotifierInterface
 {
     /** @var string|array|null sender; null — params `senderEmail`, `supportEmail` or `adminEmail` */
     public $from;
-    /** @var string path of the mail views (text views `password-changed`, `password-reset-alert`) */
+    /** @var string path of the mail views (text views `password-changed`, `password-reset-alert`, `two-factor-roles-changed`) */
     public $viewPath;
     /** @var bool send "password changed" to the user */
     public $notifyPasswordChanged = true;
@@ -35,6 +35,22 @@ class MailNotifier extends BaseObject implements NotifierInterface
         $vars = ['user' => $user, 'ip' => $req instanceof \yii\web\Request ? $req->userIP : null, 'agent' => $req instanceof \yii\web\Request ? $req->userAgent : null];
         foreach ($emails as $email) {
             $this->send('password-reset-alert', $email, $vars, RbacManager::t('A staff member restored the password by e-mail code'));
+        }
+    }
+
+    public function twoFactorRolesChanged(array $before, array $after, string $by, array $emails): void
+    {
+        $req = Yii::$app->request;
+        $vars = ['before' => $before, 'after' => $after, 'by' => $by, 'ip' => $req instanceof \yii\web\Request ? $req->userIP : null];
+        foreach ($emails as $email) {
+            $this->send('two-factor-roles-changed', $email, $vars, RbacManager::t('Two-factor login: the list of roles was changed'));
+        }
+    }
+
+    public function passwordSetByConsole($user, array $emails): void
+    {
+        foreach ($emails as $email) {
+            $this->send('password-console-alert', $email, ['user' => $user], RbacManager::t('A staff password was changed by the console command'));
         }
     }
 

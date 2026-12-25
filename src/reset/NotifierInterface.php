@@ -8,7 +8,7 @@ interface NotifierInterface
     /**
      * The password of a staff account was changed.
      * @param \yii\db\ActiveRecord $user
-     * @param string $context staff | self | reset
+     * @param string $context staff | self | reset | console (1.1)
      */
     public function passwordChanged($user, string $context): void;
 

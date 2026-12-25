@@ -31,7 +31,7 @@ $this->params['breadcrumbs'][] = $this->title;
             </tr>
             </thead>
             <tbody>
-            <?php foreach ($m->sections as $key => $s): ?>
+            <?php foreach ($m->sections() as $key => $s): ?>
                 <tr>
                     <td><?= Html::encode($s['title']) ?><?= !empty($s['pd']) ? ' <span class="badge bg-warning text-dark" title="' . Html::encode(RbacManager::t('Personal data: views are written to the log')) . '">' . RbacManager::t('PD') . '</span>' : '' ?></td>
                     <?php foreach ($rows as $r): ?>

@@ -27,6 +27,11 @@ use yura1976\rbac\reset\ResetCodeProviderInterface;
  * The superadmin (role {@see $superadminRole}) passes any check ({@see AuthManager}), is not configured in the matrix
  * and is the only one who manages staff and roles.
  *
+ * 1.1.0: the config is the base, the database is on top ({@see $dbOverrides}, page «Sections» — {@see controllers\SectionController}).
+ * The superadmin renames config sections, changes their levels, personal data flag and order, creates new sections
+ * and binds routes to sections; {@see sections()} and {@see resolve()} return the result. The map is read once
+ * per request from the cache ({@see $cache}), the cache is reset on every change.
+ *
  * Register as application component `rbac` (in common config, so that backend, console and frontend share it).
  */
 class RbacManager extends Component implements BootstrapInterface
@@ -65,6 +70,44 @@ class RbacManager extends Component implements BootstrapInterface
     /** @var array|null level => label; null — the built-in translated labels */
     public $levels;
 
+    /** @var bool read sections and route bindings edited in the admin panel from the database (tables of migration M261225100000) */
+    public $dbOverrides = true;
+    /** @var string table of sections edited in the admin panel */
+    public $sectionTable = '{{%rbac_section}}';
+    /** @var string table of route bindings edited in the admin panel */
+    public $routeTable = '{{%rbac_route}}';
+    /** @var string table of settings edited on the page «Security» (roles that must use 2FA) */
+    public $settingTable = '{{%rbac_setting}}';
+    /**
+     * @var bool a logged in staff member whose roles require 2FA and who has not set it up is sent to {@see $twoFactorRoute}
+     * at the next request (not only at the next login)
+     */
+    public $enforceTwoFactor = true;
+    /** @var string own 2FA page (setup, backup codes, voluntary 2FA) */
+    public $twoFactorRoute = 'staff/two-factor';
+    /**
+     * @var string|array|\yii\caching\CacheInterface|null cache of the map from the database (component id, config or object);
+     * null or a missing component — no cache (the tables are read once per request)
+     */
+    public $cache = 'cache';
+    /** @var string cache key prefix (the database DSN is added: several databases may share one cache server) */
+    public $cacheKey = 'yura1976/rbac/map';
+    /** @var int seconds the map is cached; 0 — until a change */
+    public $cacheDuration = 0;
+    /**
+     * @var string[] routes that cannot be rebound in the admin panel: `controller/*` or `controller/action`.
+     * {@see $publicRoutes} are always locked; public routes come only from the config.
+     */
+    public $lockedRoutes = ['site/login', 'site/logout', 'site/error', 'staff/*', 'role/*', 'sections/*', 'audit/*'];
+    /** @var string[]|null modules whose controllers are scanned on the page «Sections»; null — all except {@see $skipModules} */
+    public $scanModules;
+    /** @var int seconds the list of scanned routes is cached (new controllers appear after this time or after a change) */
+    public $scanCacheDuration = 3600;
+    /** @var bool remind the superadmin about routes that are not mapped ({@see widgets\UnassignedReminder}) */
+    public $unassignedReminder = true;
+    /** @var string route of the page «Sections» (links of the reminder) */
+    public $sectionsRoute = 'sections/index';
+
     /** @var string prefix of section permissions */
     public $permissionPrefix = 'sec';
     /** @var string permission "enter the admin panel", child of every staff role */
@@ -100,7 +143,7 @@ class RbacManager extends Component implements BootstrapInterface
     public $newUserConfig = [];
     /**
      * @var callable|null fn($user, string $password, string $context): void — set a new password on the user model
-     * (without saving). $context: `staff` (by superadmin), `self` (own password), `reset` (by e-mail code), `create`.
+     * (without saving). $context: `staff` (by superadmin), `self` (own password), `reset` (by e-mail code), `create`, `console` (1.1, staff/password).
      * Default: `setPassword()` and a new auth key (other sessions end, see {@see components\SessionGuard}).
      */
     public $passwordSetter;
@@ -113,6 +156,7 @@ class RbacManager extends Component implements BootstrapInterface
     public $controllerMap = [
         'staff' => controllers\StaffController::class,
         'role' => controllers\RoleController::class,
+        'sections' => controllers\SectionController::class,
     ];
     /** @var array controllers added to a console application by {@see bootstrap()}: id => class */
     public $consoleControllerMap = [
@@ -220,7 +264,7 @@ class RbacManager extends Component implements BootstrapInterface
     {
         $labels = $this->levelLabels();
         $out = [];
-        foreach ($this->sections as $key => $s) {
+        foreach ($this->sections() as $key => $s) {
             foreach ($s['levels'] as $level) {
                 $out[$this->permission($key, $level)] = $s['title'] . ' — ' . mb_strtolower($labels[$level] ?? $level);
             }
@@ -234,8 +278,9 @@ class RbacManager extends Component implements BootstrapInterface
         if ($section === null || $section === '') {
             return '';
         }
-        if (isset($this->sections[$section]['title'])) {
-            return $this->sections[$section]['title'];
+        $sections = $this->sections();
+        if (isset($sections[$section]['title'])) {
+            return $sections[$section]['title'];
         }
         if ($section === $this->superOnly || $section === $this->staffSection) {
             return self::t('Staff and roles');
@@ -247,7 +292,7 @@ class RbacManager extends Component implements BootstrapInterface
     public function auditSections(): array
     {
         $out = [$this->staffSection => self::t('Staff and roles')];
-        foreach ($this->sections as $k => $s) {
+        foreach ($this->sections() as $k => $s) {
             $out[$k] = $s['title'];
         }
         return $out;
@@ -255,12 +300,12 @@ class RbacManager extends Component implements BootstrapInterface
 
     public function isPd(?string $section): bool
     {
-        return $section !== null && !empty($this->sections[$section]['pd']);
+        return $section !== null && !empty($this->sections()[$section]['pd']);
     }
 
     public function hasController(string $id): bool
     {
-        return isset($this->routes[$id]);
+        return isset($this->routes[$id]) || isset($this->overrides()['routes'][$id . '/*']);
     }
 
     public function isPublicRoute(string $route): bool
@@ -270,21 +315,20 @@ class RbacManager extends Component implements BootstrapInterface
 
     /**
      * Section and level of an action: [section, level] or null — the action is not mapped.
+     * @param string $controllerId controller id; for a module controller — its unique id (`module/controller`), the config
+     *   key may be the unique id or (as in 1.0) the controller id
      * @param array $params request params (for {@see $levelResolvers} and {@see $exportParamPattern})
      */
     public function resolve(string $controllerId, string $actionId, array $params = []): ?array
     {
-        $map = $this->routes[$controllerId] ?? null;
-        if ($map === null) {
+        $e = $this->explain($controllerId, $actionId);
+        if ($e === null) {
             return null;
         }
-        [$section, $actions] = $map;
-        $level = $actions[$actionId] ?? ($this->crud[$actionId] ?? null);
-        if ($level === null) {
-            return null;
-        }
-        if (is_array($level)) {
-            return $level;
+        $section = $e['section'];
+        $level = $e['level'];
+        if (!empty($e['fixed'])) {
+            return [$section, $level];
         }
         if ($level === self::VIEW && $this->exportParamPattern !== null && preg_grep($this->exportParamPattern, array_map('strval', array_keys($params)))) {
             $level = self::EXPORT;
@@ -293,6 +337,65 @@ class RbacManager extends Component implements BootstrapInterface
             $level = (string)call_user_func($this->levelResolvers[$level], $params);
         }
         return [$section, $level];
+    }
+
+    /**
+     * Where the mapping of an action comes from: ['section' => ..., 'level' => ..., 'source' => ..., 'fixed' => bool] or null.
+     * Source: `db` — binding of the route in the admin panel; `db-controller` — the controller is bound to a section
+     * in the admin panel, the level is from the config; `db-crud` — the same, a standard action ({@see $crud});
+     * `config` — explicit config entry; `crud` — standard action of a config controller.
+     * `fixed` — the level is final ([section, level] of another section in the config), params do not change it.
+     */
+    public function explain(string $controllerId, string $actionId): ?array
+    {
+        $route = $controllerId . '/' . $actionId;
+        $db = $this->isLockedRoute($route) ? [] : $this->overrides()['routes'];
+        if (isset($db[$route])) {
+            return ['section' => $db[$route][0], 'level' => $db[$route][1] ?? self::VIEW, 'source' => 'db', 'fixed' => false];
+        }
+        $cfg = $this->routes[$controllerId] ?? null;
+        if ($cfg === null && ($p = strrpos($controllerId, '/')) !== false) {
+            $cfg = $this->routes[substr($controllerId, $p + 1)] ?? null;   // 1.0: module controllers by their id
+        }
+        $actions = $cfg[1] ?? [];
+        $level = $actions[$actionId] ?? null;
+        if (is_array($level)) {
+            return ['section' => $level[0], 'level' => $level[1], 'source' => 'config', 'fixed' => true];
+        }
+        $bound = $db[$controllerId . '/*'] ?? null;
+        if ($bound !== null) {
+            if ($level !== null) {
+                return ['section' => $bound[0], 'level' => $level, 'source' => 'db-controller', 'fixed' => false];
+            }
+            if (isset($this->crud[$actionId])) {
+                return ['section' => $bound[0], 'level' => $this->crud[$actionId], 'source' => 'db-crud', 'fixed' => false];
+            }
+            // a controller bound to «superadmin only» — every its action
+            return $bound[0] === $this->superOnly ? ['section' => $this->superOnly, 'level' => self::VIEW, 'source' => 'db-controller', 'fixed' => false] : null;
+        }
+        if ($cfg === null) {
+            return null;
+        }
+        if ($level !== null) {
+            return ['section' => $cfg[0], 'level' => $level, 'source' => 'config', 'fixed' => false];
+        }
+        if (isset($this->crud[$actionId])) {
+            return ['section' => $cfg[0], 'level' => $this->crud[$actionId], 'source' => 'crud', 'fixed' => false];
+        }
+        // 1.1: a controller of the config mapped to «superadmin only» covers all its actions (they are not «not mapped»)
+        return $cfg[0] === $this->superOnly ? ['section' => $this->superOnly, 'level' => self::VIEW, 'source' => 'config', 'fixed' => false] : null;
+    }
+
+    /** the route cannot be rebound in the admin panel: public or {@see $lockedRoutes} */
+    public function isLockedRoute(string $route): bool
+    {
+        $route = trim($route, '/');
+        if ($this->isPublicRoute($route) || in_array($route, $this->lockedRoutes, true)) {
+            return true;
+        }
+        $p = strrpos($route, '/');
+        $controller = $p === false ? $route : substr($route, 0, $p);
+        return in_array($controller . '/*', $this->lockedRoutes, true);
     }
 
     /**
@@ -327,7 +430,8 @@ class RbacManager extends Component implements BootstrapInterface
             $parts = [Yii::$app->controller->id ?? '', $parts[0]];
         }
         $params = is_array($route) ? array_slice($route, 1, null, true) : [];
-        return $this->allowed($this->resolve($parts[count($parts) - 2], $parts[count($parts) - 1], $params), $userId);
+        $action = array_pop($parts);
+        return $this->allowed($this->resolve(implode('/', $parts), $action, $params), $userId);
     }
 
     /** section permission: can('orders', 'view') */
@@ -368,13 +472,346 @@ class RbacManager extends Component implements BootstrapInterface
 
     private function currentId()
     {
-        $user = Yii::$app->has('user') ? Yii::$app->user : null;
-        return ($user === null || !$user instanceof \yii\web\User || $user->isGuest) ? null : $user->id;
+        return self::currentUserId();
+    }
+
+    /** id of the logged in user of a web application or null */
+    public static function currentUserId(): ?int
+    {
+        if (Yii::$app === null || !Yii::$app->has('user')) {
+            return null;
+        }
+        $user = Yii::$app->get('user');
+        return (!$user instanceof \yii\web\User || $user->isGuest) ? null : (int)$user->id;
     }
 
     public function getSystemRoles(): array
     {
         return $this->systemRoles ?? [$this->adminRole, $this->superadminRole];
+    }
+
+    // ---- sections and bindings from the database (1.1.0)
+
+    private $_overrides;
+    private $_sections;
+
+    /** sections from the config only (as they are written in {@see $sections}) */
+    public function configSections(): array
+    {
+        return $this->sections;
+    }
+
+    /**
+     * Sections in the order of the matrix: the config with the changes from the admin panel and the new sections.
+     * key => ['title', 'levels', 'pd', 'sort', 'source' => config|db, 'overridden' => bool]
+     */
+    public function sections(): array
+    {
+        if ($this->_sections !== null) {
+            return $this->_sections;
+        }
+        $rows = $this->overrides()['sections'];
+        $out = [];
+        $i = 0;
+        foreach ($this->sections as $key => $s) {
+            $s += ['levels' => [self::VIEW], 'pd' => false];
+            $s['pd'] = (bool)$s['pd'];
+            $s['sort'] = isset($s['sort']) ? (int)$s['sort'] : (++$i) * 10;
+            $s['source'] = 'config';
+            $s['overridden'] = false;
+            $r = $rows[$key] ?? null;
+            if ($r !== null && $r['source'] === 'config') {
+                foreach (['title', 'levels', 'pd', 'sort'] as $f) {
+                    if ($r[$f] !== null) {
+                        $s['overridden'] = $s['overridden'] || $r[$f] !== $s[$f];
+                        $s[$f] = $r[$f];
+                    }
+                }
+            }
+            $out[$key] = $s;
+        }
+        foreach ($rows as $key => $r) {
+            if ($r['source'] === 'db' && !isset($out[$key])) {
+                $out[$key] = ['title' => $r['title'] ?? $key, 'levels' => $r['levels'] ?: [self::VIEW], 'pd' => (bool)$r['pd'],
+                    'sort' => $r['sort'] ?? 100000, 'source' => 'db', 'overridden' => false];
+            }
+        }
+        uasort($out, function ($a, $b) {
+            return $a['sort'] <=> $b['sort'];
+        });
+        return $this->_sections = $out;
+    }
+
+    /** a setting from the page «Security» or null — not changed there (the config works) */
+    public function setting(string $name): ?string
+    {
+        return $this->overrides()['settings'][$name] ?? null;
+    }
+
+    /** roles that must use 2FA as set on the page «Security»; null — not set there (the config works) */
+    public function twoFactorRolesSetting(): ?array
+    {
+        $v = $this->setting(models\RbacSetting::TWO_FACTOR_ROLES);
+        if ($v === null) {
+            return null;
+        }
+        $roles = json_decode($v, true);
+        return is_array($roles) ? array_values(array_map('strval', $roles)) : null;
+    }
+
+    /**
+     * Notify the superadmins: the roles that must use 2FA were changed. The notifier implements
+     * {@see reset\SecurityNotifierInterface}, otherwise the default {@see reset\MailNotifier} sends it.
+     * @param string[] $before role titles
+     * @param string[] $after role titles
+     */
+    public function notifyTwoFactorRoles(array $before, array $after, $byUserId): void
+    {
+        $emails = $this->superadminEmails();
+        if (!$emails) {
+            return;
+        }
+        try {
+            $this->getSecurityNotifier()->twoFactorRolesChanged($before, $after, (string)$this->emailOf($byUserId), $emails);
+        } catch (\Throwable $e) {
+            Yii::error('rbac: 2FA roles notification: ' . $e->getMessage(), __METHOD__);
+        }
+    }
+
+    /** the notifier of the page «Security» and of the console password change (the default mailer, if the notifier does not implement it) */
+    public function getSecurityNotifier(): reset\SecurityNotifierInterface
+    {
+        $n = $this->getNotifier();
+        return $n instanceof reset\SecurityNotifierInterface ? $n : new reset\MailNotifier();
+    }
+
+    /** e-mails of all superadmins */
+    public function superadminEmails(): array
+    {
+        $emails = [];
+        foreach ($this->superadminIds() as $id) {
+            if (($e = $this->emailOf($id)) !== null) {
+                $emails[] = $e;
+            }
+        }
+        return array_values(array_unique($emails));
+    }
+
+    /** a section exists (config or database) */
+    public function hasSection(string $key): bool
+    {
+        return isset($this->sections()[$key]);
+    }
+
+    /**
+     * Data from the database: ['sections' => [key => row], 'routes' => [route => [section, level]]].
+     * One cached read per request; without the tables — empty.
+     */
+    public function overrides(): array
+    {
+        if ($this->_overrides === null) {
+            $this->_overrides = $this->loadOverrides();
+        }
+        return $this->_overrides;
+    }
+
+    /** forget the map: after a change in the database (also resets the cache) */
+    public function invalidate(): void
+    {
+        $this->_overrides = null;
+        $this->_sections = null;
+        $cache = $this->getCacheComponent();
+        if ($cache !== null) {
+            $cache->delete($this->mapCacheKey());
+            $cache->delete($this->mapCacheKey('scan'));
+        }
+    }
+
+    /** the cache of the map or null */
+    public function getCacheComponent(): ?\yii\caching\CacheInterface
+    {
+        if ($this->cache === null) {
+            return null;
+        }
+        if (is_string($this->cache)) {
+            return Yii::$app !== null && Yii::$app->has($this->cache) ? Yii::$app->get($this->cache) : null;
+        }
+        if (!$this->cache instanceof \yii\caching\CacheInterface) {
+            $this->cache = Yii::createObject($this->cache);
+        }
+        return $this->cache;
+    }
+
+    public function mapCacheKey(string $part = 'map'): array
+    {
+        $db = Yii::$app->db;
+        return [$this->cacheKey, $part, $db->dsn, (string)$db->tablePrefix, $this->sectionTable, $this->routeTable];
+    }
+
+    private function loadOverrides(): array
+    {
+        $empty = ['sections' => [], 'routes' => [], 'settings' => []];
+        if (!$this->dbOverrides || Yii::$app === null || !Yii::$app->has('db')) {
+            return $empty;
+        }
+        $cache = $this->getCacheComponent();
+        $key = $this->mapCacheKey();
+        if ($cache !== null) {
+            $v = $cache->get($key);
+            if (is_array($v) && isset($v['sections'], $v['routes'], $v['settings'])) {
+                return $v;
+            }
+        }
+        $db = Yii::$app->db;
+        try {
+            // before the migration — the config only (and nothing is cached: the tables may appear any time)
+            $hasSettings = $db->getTableSchema($this->settingTable) !== null;
+            $hasSections = $db->getTableSchema($this->sectionTable) !== null && $db->getTableSchema($this->routeTable) !== null;
+            if (!$hasSettings && !$hasSections) {
+                return $empty;
+            }
+            $out = $empty;
+            foreach ($hasSettings ? (new \yii\db\Query())->from($this->settingTable)->all($db) : [] as $r) {
+                $out['settings'][(string)$r['name']] = $r['value'] === null ? null : (string)$r['value'];
+            }
+            if (!$hasSections) {
+                return $out;   // not cached: the second migration may be applied any time
+            }
+            $order = array_keys($this->levelLabels());
+            foreach ((new \yii\db\Query())->from($this->sectionTable)->orderBy(['id' => SORT_ASC])->all($db) as $r) {
+                $levels = null;
+                if ($r['levels'] !== null && $r['levels'] !== '') {
+                    $levels = array_values(array_intersect($order, array_map('trim', explode(',', (string)$r['levels']))));
+                }
+                $out['sections'][(string)$r['section']] = [
+                    'source' => (string)$r['source'],
+                    'title' => $r['title'] !== null && $r['title'] !== '' ? (string)$r['title'] : null,
+                    'levels' => $levels,
+                    'pd' => $r['pd'] === null ? null : (bool)$r['pd'],
+                    'sort' => $r['sort'] === null ? null : (int)$r['sort'],
+                ];
+            }
+            foreach ((new \yii\db\Query())->from($this->routeTable)->orderBy(['id' => SORT_ASC])->all($db) as $r) {
+                $out['routes'][(string)$r['route']] = [(string)$r['section'], $r['level'] !== null && $r['level'] !== '' ? (string)$r['level'] : null];
+            }
+        } catch (\Throwable $e) {
+            Yii::warning('rbac: sections from the database are not read: ' . $e->getMessage(), __METHOD__);
+            return $empty;
+        }
+        if ($cache !== null && $hasSettings) {   // both migrations applied — the map may be cached
+            $cache->set($key, $out, $this->cacheDuration);
+        }
+        return $out;
+    }
+
+    // ---- routes of the admin panel (page «Sections»)
+
+    /**
+     * Routes of the web application found by {@see components\RouteScanner} (cached for {@see $scanCacheDuration}):
+     * list of ['route', 'controller', 'action'].
+     */
+    public function scannedRoutes(?\yii\base\Module $app = null): array
+    {
+        $app = $app ?? Yii::$app;
+        if (!$app instanceof \yii\web\Application) {
+            return [];
+        }
+        $cache = $this->getCacheComponent();
+        $key = $this->mapCacheKey('scan');
+        if ($cache !== null && is_array($v = $cache->get($key))) {
+            return $v;
+        }
+        $routes = (new components\RouteScanner(['skipModules' => $this->skipModules, 'modules' => $this->scanModules]))->scan($app);
+        if ($cache !== null) {
+            $cache->set($key, $routes, $this->scanCacheDuration);
+        }
+        return $routes;
+    }
+
+    /** scanned routes that are not mapped (superadmin only): list of routes */
+    public function unassignedRoutes(): array
+    {
+        $out = [];
+        foreach ($this->scannedRoutes() as $r) {
+            if (!$this->isPublicRoute($r['route']) && $this->explain($r['controller'], $r['action']) === null) {
+                $out[] = $r['route'];
+            }
+        }
+        return $out;
+    }
+
+    /**
+     * All known routes for the page «Sections»: scanned, explicit config entries and bindings from the database.
+     * route => ['route', 'controller', 'action', 'scanned' => bool]
+     */
+    public function knownRoutes(): array
+    {
+        $out = [];
+        foreach ($this->scannedRoutes() as $r) {
+            $out[$r['route']] = $r + ['scanned' => true];
+        }
+        foreach ($this->routes as $controller => $map) {
+            foreach (array_keys((array)($map[1] ?? [])) as $action) {
+                $route = $controller . '/' . $action;
+                $out[$route] = $out[$route] ?? ['route' => $route, 'controller' => (string)$controller, 'action' => (string)$action, 'scanned' => false];
+            }
+        }
+        foreach (array_keys($this->overrides()['routes']) as $route) {
+            $p = strrpos($route, '/');
+            if ($p !== false && substr($route, $p + 1) !== '*' && !isset($out[$route])) {
+                $out[$route] = ['route' => $route, 'controller' => substr($route, 0, $p), 'action' => substr($route, $p + 1), 'scanned' => false];
+            }
+        }
+        ksort($out);
+        return $out;
+    }
+
+    /** roles that have one of the permissions: list of role names */
+    public function rolesWithPermissions(array $names): array
+    {
+        if (!$names) {
+            return [];
+        }
+        $auth = Yii::$app->authManager;
+        if ($auth instanceof \yii\rbac\DbManager) {
+            return array_values(array_unique((new \yii\db\Query())->select('parent')->from($auth->itemChildTable)
+                ->where(['child' => array_values($names)])->column($auth->db)));
+        }
+        $out = [];
+        foreach ($auth->getRoles() as $name => $role) {
+            if (array_intersect($names, array_keys($auth->getChildren($name)))) {
+                $out[] = $name;
+            }
+        }
+        return $out;
+    }
+
+    /**
+     * Permissions in RBAC as the sections say: create the missing ones, update descriptions, remove $remove.
+     * @param string[] $remove permissions to remove (a deleted section or level) — they disappear from roles too
+     */
+    public function syncPermissions(array $remove = []): void
+    {
+        $auth = Yii::$app->authManager;
+        $existing = $auth->getPermissions();
+        $wanted = $this->permissions();
+        foreach ($remove as $name) {
+            if (isset($existing[$name]) && !isset($wanted[$name])) {
+                $auth->remove($existing[$name]);
+            }
+        }
+        foreach ($wanted as $name => $description) {
+            if (!isset($existing[$name])) {
+                $p = $auth->createPermission($name);
+                $p->description = $description;
+                $auth->add($p);
+            } elseif ($existing[$name]->description !== $description) {
+                $p = $existing[$name];
+                $p->description = $description;
+                $auth->update($name, $p);
+            }
+        }
+        $auth->invalidateCache();
     }
 
     // ---- users

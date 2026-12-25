@@ -95,7 +95,8 @@ class StaffController extends Controller
     }
 
     /**
-     * Own two-factor login page: status, setup, new backup codes by the current code, "Forget all trusted devices".
+     * Own two-factor login page: status, setup, new backup codes by the current code, "Forget all trusted devices";
+     * 1.1: voluntary 2FA — set up when the roles do not require it, «ask the code at login», disable by the current code.
      */
     public function actionTwoFactor()
     {
@@ -111,6 +112,27 @@ class StaffController extends Controller
             $n = TwoFactor::forgetDevices($id);
             $session->setFlash('success', RbacManager::t('Trusted devices forgotten: {n}. The code will be needed at the next login on them.', ['n' => $n]));
             return $this->redirect(['two-factor']);
+        }
+        $required = TwoFactor::required($id);
+        // 1.1: voluntary 2FA — the code is asked at login although the roles do not require it
+        if (Yii::$app->request->isPost && $do === 'ask' && $enabled && !$required) {
+            TwoFactor::setVoluntary($id, true);
+            $session->setFlash('success', RbacManager::t('The code will be asked at every login.'));
+            return $this->redirect(['two-factor']);
+        }
+        // 1.1: disable 2FA (only when the roles do not require it) — by the current code from the app or a backup code
+        if ($do === 'disable' && $enabled && $model->load(Yii::$app->request->post()) && $model->validate()) {
+            if ($required) {
+                $model->addError('code', RbacManager::t('Two-factor login is required for your role — it cannot be disabled.'));
+            } else {
+                [$method, $error] = TwoFactor::check($id, (string)$model->code, true);
+                if ($method !== null) {
+                    TwoFactor::disable($id);
+                    $session->setFlash('success', RbacManager::t('Two-factor login is disabled.'));
+                    return $this->redirect(['two-factor']);
+                }
+                $model->addError('code', $error);
+            }
         }
         if ($do === 'codes' && $enabled && $model->load(Yii::$app->request->post()) && $model->validate()) {
             [$method, $error] = TwoFactor::check($id, (string)$model->code, false);
@@ -137,7 +159,9 @@ class StaffController extends Controller
         return $this->render('two-factor', [
             'model' => $model,
             'user' => $user,
-            'required' => TwoFactor::required($id),
+            'required' => $required,
+            'voluntary' => TwoFactor::isVoluntary($row),
+            'do' => $do,
             'row' => $row,
             'backupLeft' => $row ? TwoFactor::backupLeft($id) : 0,
             'devices' => $row ? TwoFactor::devices($id) : [],

@@ -34,7 +34,7 @@ $formName = $model->formName();
         </tr>
         </thead>
         <tbody>
-        <?php foreach ($m->sections as $key => $s): ?>
+        <?php foreach ($m->sections() as $key => $s): ?>
             <tr>
                 <td><?= Html::encode($s['title']) ?><?= !empty($s['pd']) ? ' <span class="badge bg-warning text-dark">' . RbacManager::t('PD') . '</span>' : '' ?></td>
                 <?php foreach ($m->levelLabels() as $level => $label): ?>

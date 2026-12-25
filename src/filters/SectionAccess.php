@@ -47,9 +47,15 @@ class SectionAccess extends ActionFilter
             $user->loginRequired();
             return false;
         }
+        // 1.1: the roles now require 2FA and it is not set up — to the own 2FA page at once (not at the next login)
+        if ($m->enforceTwoFactor && $route !== $m->twoFactorRoute && !$this->twoFactorReady($m, (int)$user->id)) {
+            Yii::$app->session->setFlash('warning', RbacManager::t('Two-factor login is now required for your role. Set it up to continue working in the admin panel.'));
+            Yii::$app->response->redirect([ '/' . $m->twoFactorRoute]);
+            return false;
+        }
         $request = Yii::$app->request;
         $params = array_merge($request->getQueryParams(), (array)$request->getBodyParams());
-        $resolved = $m->resolve($action->controller->id, $action->id, $params);
+        $resolved = $m->resolve($action->controller->getUniqueId(), $action->id, $params);
         $staff = $m->isStaff();
         $audit = Audit::instance();
 
@@ -80,6 +86,27 @@ class SectionAccess extends ActionFilter
             }
         }
         return true;
+    }
+
+    /**
+     * 2FA is not required for the account, or it is set up. Remembered in the session once set up (no query per request);
+     * a 2FA reset changes the auth key — the session ends ({@see SessionGuard}).
+     */
+    private function twoFactorReady(RbacManager $m, int $userId): bool
+    {
+        if (!\yura1976\rbac\components\TwoFactor::required($userId)) {
+            return true;
+        }
+        $session = Yii::$app->session;
+        $key = $m->getTwoFactorConfig()->pendingKey . '_ready';
+        if ((int)$session->get($key) === $userId) {
+            return true;
+        }
+        if (\yura1976\rbac\components\TwoFactor::enabled($userId)) {
+            $session->set($key, $userId);
+            return true;
+        }
+        return false;
     }
 
     private function auditSection(RbacManager $m, ?array $resolved): ?string
