@@ -3,9 +3,10 @@
     "description": "Section-based RBAC for Yii2 advanced admin panels: sections × view/edit/delete/export from config with overrides in the admin panel, superadmin, staff and role matrix screens, access filter, password reset by e-mail code, session guard, TOTP 2FA",
     "type": "yii2-extension",
     "keywords": ["yii2", "rbac", "admin", "permissions", "roles", "staff", "2fa", "totp", "two-factor"],
+    "homepage": "https://github.com/Yura1976/yii2-rbac-manager",
     "license": "MIT",
     "authors": [
-        {"name": "Yura1976", "homepage": "https://github.com/Yura1976"}
+        {"name": "Yuriy Demchishin", "homepage": "https://demchishin.ru", "role": "Developer"}
     ],
     "support": {
         "issues": "https://github.com/Yura1976/yii2-rbac-manager/issues",

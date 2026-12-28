@@ -1,5 +1,7 @@
 # yii2-rbac-manager
 
+> Author: [Yuriy Demchishin](https://demchishin.ru) — website development to order.
+
 Section-based access control for Yii2 **advanced** admin panels, built on the standard `yii\rbac\DbManager`.
 
 * a staff role is a set of permissions **"section × level"** (view, edit, delete, export) — sections, levels and the
@@ -238,6 +240,19 @@ login-page actions take `view`. The package views are in `src/views`.
 composer install
 vendor/bin/phpunit
 ```
+
+## Author & website development
+
+Created and maintained by **Yuriy Demchishin**, a web developer with 20+ years of experience.
+The package was extracted from a production Yii2 website, where it manages staff roles, section permissions and two-factor login.
+
+I build websites for businesses to order: corporate websites, landing pages, online stores, portals
+and admin panels, **WordPress website development**, custom web applications in PHP (Yii2) and Python
+(Django, FastAPI) with MySQL and PostgreSQL. Turnkey projects together with partner designers and
+advertising specialists.
+
+- Website: [demchishin.ru](https://demchishin.ru)
+- Telegram: [@IWebproger](https://t.me/IWebproger)
 
 ## License
 
