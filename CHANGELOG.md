@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1.1 — 2026-12-28
+
+- Documentation only: author section in README.md / README.ru.md, `authors` and `homepage` in composer.json.
+  No code changes.
+
 ## 1.1.0 — 2026-12-25
 
 Sections and route bindings edited by the superadmin on top of the config. Nothing changes until something is edited:
